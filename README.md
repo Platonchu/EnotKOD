@@ -21,4 +21,5 @@
 ### 1. Запуск EnotKOD Studio (AppImage)
 1. Перейди в папку со студией (или туда, где лежит `EnotKOD-Studio-x86_64.AppImage`).
 2. Убедись, что файл исполняемый:
+   ```bash
    chmod +x EnotKOD-Studio-x86_64.AppImage
