@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "apps": [
+    { "id": "music", "title": "Плеер песен" },
+    { "id": "calculator", "title": "Калькулятор" },
+    { "id": "metronome", "title": "Метроном" },
+    { "id": "notes", "title": "Шпаргалки" },
+    { "id": "bluetooth", "title": "Bluetooth-плеер" },
+    { "id": "slots", "title": "Слоты" },
+    { "id": "snake", "title": "Змейка" },
+    { "id": "tetris", "title": "Тетрис" },
+    { "id": "bottle", "title": "Баттл-флип" },
+    { "id": "flappy", "title": "Flappy Bird" },
+    { "id": "pong", "title": "Понг" },
+    { "id": "dino", "title": "Динозаврик" },
+    { "id": "doodle", "title": "Прыгун" },
+    { "id": "clicker", "title": "Кликер" }
+  ]
+}
