@@ -39,7 +39,7 @@
 #include "peanut_gb.h"
 
 #define EEPROM_SIZE 256
-const char* FW_VERSION = "v2.9.0-TFT";
+const char* FW_VERSION = "v2.9.1-TFT";
 const char* OTA_URL = "https://github.com/Platonchu/EnotKOD/releases/latest/download/firmware.bin";
 const char* APP_STORE_URL = "https://raw.githubusercontent.com/Platonchu/EnotKOD/main/apps/index.json";
 const char* APP_SCRIPT_BASE_URL = "https://raw.githubusercontent.com/Platonchu/EnotKOD/main/apps/";
@@ -4020,13 +4020,13 @@ const char* stateToName(GameState st) {
     case ST_TEST_CONFIRM:
     case ST_TEST_MELODY:
     case ST_TEST_MODE: return "Тест устройства";
-    case ST_WIFI_MANAGEMENT:
-    case ST_WIFI_CONNECTED_INFO:
-    case ST_WIFI_SCAN:
-    case ST_WIFI_LIST:
-    case ST_WIFI_KEYBOARD:
-    case ST_WIFI_CONNECTING:
-    case ST_WIFI_ERROR: return "Wi-Fi";
+    case ST_WIFI_MANAGEMENT: return "Wi-Fi: управление";
+    case ST_WIFI_CONNECTED_INFO: return "Wi-Fi: подключено";
+    case ST_WIFI_SCAN: return "Wi-Fi: поиск сетей";
+    case ST_WIFI_LIST: return "Wi-Fi: сети";
+    case ST_WIFI_KEYBOARD: return "Wi-Fi: пароль";
+    case ST_WIFI_CONNECTING: return "Wi-Fi: подключение";
+    case ST_WIFI_ERROR: return "Wi-Fi: ошибка";
     case ST_GAME_SELECT: return "Выбор игры";
     case ST_EMU_NES_SELECT: return "Эмулятор NES";
     case ST_EMU_GB_SELECT:
@@ -6831,6 +6831,18 @@ void handleButtons() {
     return;
   }
 
+  if (gameState == ST_WIFI_SCAN) {
+    if (leftPressed || buttonBPressed) {
+      lastBtnActionMs = now;
+      WiFi.scanDelete();
+      wifiScanActive = false;
+      gameState = ST_WIFI_MANAGEMENT;
+      menuCursor = 0;
+      markDirty();
+    }
+    return;
+  }
+
   if (gameState == ST_EMU_NES_SELECT || gameState == ST_EMU_GB_SELECT) {
     bool isGb = (gameState == ST_EMU_GB_SELECT);
     if ((unsigned long)(now - lastBtnActionMs) > 130) {
@@ -9085,6 +9097,97 @@ void renderDisplay() {
         }
         drawScrollIndicator(menuCursor, 5);
       }
+      break;
+
+    case ST_WIFI_SCAN:
+      drawHeaderBar("ПОИСК WI-FI", "СКАН");
+      u8g2.setFont(ENOT_FONT_SMALL);
+      u8g2.drawUTF8(4, 28, "Ищу доступные сети...");
+      u8g2.drawUTF8(4, 41, "Это может занять несколько");
+      u8g2.drawUTF8(4, 51, "секунд. B: назад");
+      break;
+
+    case ST_WIFI_LIST:
+      drawHeaderBar("СЕТИ WI-FI");
+#ifdef ENOTKOD_OFFLINE_SIM
+      u8g2.setFont(ENOT_FONT_SMALL);
+      u8g2.drawUTF8(4, 29, "Поиск недоступен");
+      u8g2.drawUTF8(4, 41, "в офлайн-эмуляторе");
+      drawFooterHint("B: назад");
+#else
+      if (wifiNetCount <= 0) {
+        u8g2.setFont(ENOT_FONT_SMALL);
+        u8g2.drawUTF8(4, 29, "Сети не найдены");
+        u8g2.drawUTF8(4, 41, "Попробуй сканировать ещё");
+        drawFooterHint("B: назад");
+      } else {
+        int first = constrain(menuCursor - 1, 0, max(0, wifiNetCount - 3));
+        for (int row = 0; row < 3 && first + row < wifiNetCount; row++) {
+          int idx = first + row;
+          String ssid = WiFi.SSID(idx);
+          if (ssid.length() > 15) ssid = ssid.substring(0, 12) + "...";
+          String label = ssid + " " + String(WiFi.RSSI(idx)) + "dB";
+          drawMenuRow(idx, menuCursor, 24 + row * 10, label.c_str(), -1);
+        }
+        drawScrollIndicator(menuCursor, wifiNetCount);
+        drawFooterHint("U/D: выбор A: пароль", "B: назад");
+      }
+#endif
+      break;
+
+    case ST_WIFI_KEYBOARD:
+      drawHeaderBar("ПАРОЛЬ WI-FI");
+      {
+        u8g2.setFont(ENOT_FONT_SMALL);
+        String network = String(targetSsid);
+        if (network.length() > 18) network = network.substring(0, 15) + "...";
+        u8g2.drawUTF8(2, 20, (String("Сеть: ") + network).c_str());
+        String maskedPassword;
+        size_t passLength = strlen(inputPassword);
+        for (size_t i = 0; i < min(passLength, (size_t)12); i++) maskedPassword += '*';
+        u8g2.drawUTF8(2, 29, (String("Ключ: ") + maskedPassword).c_str());
+
+        int firstRow = constrain(kbRow - 1, 0, 2);
+        for (int visibleRow = 0; visibleRow < 3; visibleRow++) {
+          int row = firstRow + visibleRow;
+          for (int col = 0; col < 10; col++) {
+            int x = 3 + col * 12;
+            int y = 36 + visibleRow * 7;
+            char key[2] = { KB_PAGES[kbPage][row][col], '\0' };
+            if (row == kbRow && col == kbCol) u8g2.drawBox(x - 1, y - 7, 9, 9);
+            u8g2.setDrawColor((row == kbRow && col == kbCol) ? 0 : 1);
+            u8g2.drawUTF8(x, y, (key[0] == ' ' ? "_" : key));
+            u8g2.setDrawColor(1);
+          }
+        }
+        u8g2.drawHLine(0, 55, 128);
+        u8g2.drawUTF8(2, 63, "A: выбрать  O: вход  X: отмена");
+      }
+      break;
+
+    case ST_WIFI_CONNECTING:
+      drawHeaderBar("WI-FI", "ПОДКЛ.");
+      u8g2.setFont(ENOT_FONT_SMALL);
+      u8g2.drawUTF8(4, 29, "Подключаюсь к сети:");
+      {
+        String network = String(targetSsid);
+        if (network.length() > 19) network = network.substring(0, 16) + "...";
+        u8g2.drawUTF8(4, 42, network.c_str());
+      }
+      u8g2.drawUTF8(4, 53, "Ожидай, до 30 секунд");
+      break;
+
+    case ST_WIFI_ERROR:
+      drawHeaderBar("WI-FI", "ОШИБКА");
+      u8g2.setFont(ENOT_FONT_SMALL);
+#ifdef ENOTKOD_OFFLINE_SIM
+      u8g2.drawUTF8(4, 31, "Wi-Fi недоступен");
+      u8g2.drawUTF8(4, 44, "в офлайн-эмуляторе");
+#else
+      u8g2.drawUTF8(4, 31, "Не удалось подключиться");
+      u8g2.drawUTF8(4, 44, "Проверь пароль и повтори");
+#endif
+      drawFooterHint("Возврат к вводу пароля");
       break;
 
     case ST_WIFI_CONNECTED_INFO:
