@@ -39,9 +39,10 @@
 #include "peanut_gb.h"
 
 #define EEPROM_SIZE 256
-const char* FW_VERSION = "v2.8.0-TFT";
+const char* FW_VERSION = "v2.9.0-TFT";
 const char* OTA_URL = "https://github.com/Platonchu/EnotKOD/releases/latest/download/firmware.bin";
 const char* APP_STORE_URL = "https://raw.githubusercontent.com/Platonchu/EnotKOD/main/apps/index.json";
+const char* APP_SCRIPT_BASE_URL = "https://raw.githubusercontent.com/Platonchu/EnotKOD/main/apps/";
 const char* NOTES_FILE = "/notes.json";
 const char* SONGS_FILE = "/songs.json";
 const char* SD_CONFIG_FILE = "/ENOTkod/Config/setup.json";
@@ -219,7 +220,8 @@ enum GameState : uint8_t {
   ST_EMU_GB_RUN,
   ST_TOOLS_MENU,
   ST_APP_STORE,
-  ST_BT_PLAYER
+  ST_BT_PLAYER,
+  ST_SCRIPT_APP
 };
 
 static const char* const MAIN_MENU_ITEMS[] = {
@@ -1514,6 +1516,8 @@ void updateSongPlayback(unsigned long now);
 void stopMetronome(bool goToMenu = false);
 void setMetronomeBpm(int nextBpm);
 void updateMetronome(unsigned long now);
+static void loadAppStoreCatalog();
+static void drawAppStore();
 void startToneSeq(const ToneStep* seq, uint8_t len, bool returnToTest = false);
 void updateToneSeq(unsigned long now);
 void playWinSound();
@@ -1679,9 +1683,10 @@ unsigned long nextSongStepMs = 0;
 String activeSongStepLabel = "";
 
 const int MIN_BPM = 20;
-const int MAX_BPM = 2000;
+const int MAX_BPM = 300;
 int metroBpm = 120;
 bool metroRunning = false;
+bool metroWebOwned = false;
 int metroBeat = 0;
 unsigned long nextMetroMs = 0;
 
@@ -1720,9 +1725,25 @@ static String btPlayerName = "ENOTKOD";
 struct StoreApp {
   String id;
   String title;
+  String scriptUrl;
+  bool installed;
+};
+struct UserAppLabel {
+  char name[25];
+  uint16_t line;
 };
 static std::vector<StoreApp> appStoreItems;
 static bool appStoreOnline = false;
+static String appStoreStatus;
+static std::vector<String> userAppScript;
+static std::vector<UserAppLabel> userAppLabels;
+static String userAppId, userAppTitle, userAppError;
+static int userAppPc = 0, userAppCounter = 0, userAppRandomValue = 0;
+static unsigned long userAppWakeMs = 0, userAppLastRunMs = 0;
+static unsigned long userAppTimerStartMs = 0, userAppSelectHeldMs = 0;
+static uint16_t userAppPendingButtons = 0;
+static bool userAppRunning = false, userAppTimerStarted = false;
+static bool userAppFaulted = false, userAppIgnoreButtonsOnce = false;
 
 unsigned long stopwatchStart = 0;
 unsigned long stopwatchElapsed = 0;
@@ -2108,7 +2129,7 @@ button.secretOff{background:#3b2b10;border-color:#a16207;color:#fef08a;}
       <button class='sec' onclick="sendMode('metro')">Метроном</button>
       <button class='sec' onclick="sendMode('calc')">Калькулятор</button>
       <button class='sec' onclick="sendMode('piano')">Плеер песен</button>
-      <button class='sec' onclick="sendMode('store')">Магазин приложений</button>
+      <button class='sec' onclick="sendMode('store')">Загрузить приложения</button>
       <button class='sec' onclick="sendMode('btplayer')">Bluetooth-плеер</button>
       <button class='sec' onclick="sendMode('notes')">Шпаргалки</button>
       <a class='btn sec' href='/update'>Загрузить .bin</a>
@@ -2163,9 +2184,9 @@ button.secretOff{background:#3b2b10;border-color:#a16207;color:#fef08a;}
 
 <div class='pane' id='panePiano'>
   <div class='card'>
-    <h3>Метроном (20–2000 BPM)</h3>
+    <h3>Метроном (20–300 BPM)</h3>
     <div class='row'>
-      <input type='number' id='metroBpmInput' min='20' max='2000' value='120' style='margin:0;flex:1;min-width:120px;'>
+      <input type='number' id='metroBpmInput' min='20' max='300' value='120' style='margin:0;flex:1;min-width:120px;'>
       <button type='button' class='teal' onclick='setMetroWeb(true)' style='width:auto;'>Старт</button>
       <button type='button' class='sec' onclick='setMetroWeb(false)' style='width:auto;'>Стоп</button>
     </div>
@@ -2842,7 +2863,7 @@ static bool isBusyRealtimeGame(GameState st) {
   return (st == ST_SPINNING || st == ST_SNAKE_GAME || st == ST_TETRIS_GAME ||
           st == ST_FLAPPY_GAME || st == ST_PONG_GAME || st == ST_DINO_GAME ||
           st == ST_DOODLE_GAME || st == ST_OTA_UPDATING || st == ST_WIFI_SCAN ||
-          st == ST_EMU_GB_RUN);
+          st == ST_EMU_GB_RUN || st == ST_SCRIPT_APP);
 }
 
 void exitCurrentGameToSelect() {
@@ -3689,6 +3710,7 @@ String freqToLabel(int freq) {
 void playMidiNote(int midiNote, int durMs) {
   stopSongPlayback();
   metroRunning = false;
+  metroWebOwned = false;
   midiNote = constrain(midiNote, 36, 96);
   durMs = constrain(durMs, 40, 2000);
   int freq = midiToFreq(midiNote);
@@ -3701,6 +3723,7 @@ void playMidiNote(int midiNote, int durMs) {
 void triggerPauseStep(int durMs) {
   stopSongPlayback();
   metroRunning = false;
+  metroWebOwned = false;
   lastPlayedFreq = 0;
   lastPlayedNoteName = "Пауза";
   noTone(BUZZER_PIN);
@@ -3736,6 +3759,7 @@ static void applySongStepAt(size_t idx, unsigned long baseMs) {
 void startSongPlayback(int songIdx) {
   if (songIdx < 0 || songIdx >= (int)songsList.size() || songsList[songIdx].steps.empty()) return;
   metroRunning = false;
+  metroWebOwned = false;
   noTone(BUZZER_PIN);
   activeSeq = nullptr;
   activeSeqLen = 0;
@@ -3764,6 +3788,7 @@ void updateSongPlayback(unsigned long now) {
 
 void stopMetronome(bool goToMenu) {
   metroRunning = false;
+  metroWebOwned = false;
   metroBeat = 0;
   noTone(BUZZER_PIN);
   if (goToMenu) {
@@ -3780,7 +3805,11 @@ void setMetronomeBpm(int nextBpm) {
 }
 
 void updateMetronome(unsigned long now) {
-  if (!metroRunning || (gameState != ST_METRONOME && !webServerStarted)) return;
+  if (!metroRunning) return;
+  if (gameState != ST_METRONOME && (!metroWebOwned || !webServerStarted)) {
+    stopMetronome(false);
+    return;
+  }
   if ((long)(now - nextMetroMs) < 0) return;
   const unsigned long beatInterval = max(1UL, 60000UL / (unsigned long)constrain(metroBpm, MIN_BPM, MAX_BPM));
   nextMetroMs = now + beatInterval;
@@ -4034,8 +4063,9 @@ const char* stateToName(GameState st) {
     case ST_ART_VIEW: return "Рисунок";
     case ST_SD_BROWSER: return "Файловый браузер";
     case ST_IMAGE_VIEW: return "Просмотр изображения";
-    case ST_APP_STORE: return "Магазин приложений";
+    case ST_APP_STORE: return "Приложения";
     case ST_BT_PLAYER: return "Bluetooth-плеер";
+    case ST_SCRIPT_APP: return userAppTitle.length() ? userAppTitle.c_str() : "Приложение";
     case ST_RECOVERY_MENU:
     case ST_OTA_WAIT:
     case ST_OTA_UPDATING:
@@ -4544,8 +4574,9 @@ void handleModeWeb() {
       lastWebStatus = "Открыт плеер песен";
     } else if (m == "store") {
       gameState = ST_APP_STORE;
+      loadAppStoreCatalog();
       menuCursor = 0;
-      lastWebStatus = "Открыт магазин приложений";
+      lastWebStatus = "Открыта загрузка приложений";
     } else if (m == "btplayer") {
       gameState = ST_BT_PLAYER;
       lastWebStatus = "Открыт Bluetooth-плеер";
@@ -4727,6 +4758,7 @@ void setupWebServerRoutes() {
     if (server.hasArg("bpm")) setMetronomeBpm(constrain(server.arg("bpm").toInt(), MIN_BPM, MAX_BPM));
     if (server.hasArg("running") && server.arg("running") == "1") {
       metroRunning = true;
+      metroWebOwned = true;
       metroBeat = 3;
       nextMetroMs = millis();
       lastWebStatus = "Метроном запущен: " + String(metroBpm) + " BPM";
@@ -4793,6 +4825,7 @@ static void stopWebServer() {
   WiFi.mode(WIFI_OFF);
 #endif
   metroRunning = false;
+  metroWebOwned = false;
   noTone(BUZZER_PIN);
 }
 
@@ -5013,14 +5046,14 @@ static void updateBluetoothPlayer() {
 }
 #endif
 
-static bool isSupportedStoreApp(const String& id) {
-  static const char* const supported[] = {
-    "music", "calculator", "metronome", "notes", "bluetooth",
-    "slots", "snake", "tetris", "bottle", "flappy", "pong",
-    "dino", "doodle", "clicker"
-  };
-  for (const char* item : supported) if (id == item) return true;
-  return false;
+static bool isSafeStoreAppId(const String& id) {
+  if (id.length() == 0 || id.length() > 24) return false;
+  for (size_t i = 0; i < id.length(); i++) {
+    char ch = id[i];
+    if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_'))
+      return false;
+  }
+  return true;
 }
 
 static bool readJsonStringField(const String& object, const char* key, String& value) {
@@ -5049,19 +5082,106 @@ static bool readJsonStringField(const String& object, const char* key, String& v
   return false;
 }
 
-static void setBuiltInStoreCatalog() {
-  static const StoreApp defaults[] = {
-    { "music", "Плеер песен" }, { "calculator", "Калькулятор" },
-    { "metronome", "Метроном" }, { "notes", "Шпаргалки" },
-    { "bluetooth", "Bluetooth-плеер" }, { "slots", "Слоты" },
-    { "snake", "Змейка" }, { "tetris", "Тетрис" },
-    { "bottle", "Баттл-флип" }, { "flappy", "Flappy Bird" },
-    { "pong", "Понг" }, { "dino", "Динозаврик" },
-    { "doodle", "Прыгун" }, { "clicker", "Кликер" }
-  };
-  appStoreItems.clear();
-  for (const StoreApp& item : defaults) appStoreItems.push_back(item);
-  appStoreItems.push_back({ "back", "Назад" });
+static String storeAppPath(const String& name, bool onSd) {
+  return String(onSd ? "/ENOTkod/Apps/" : "/Apps/") + name;
+}
+
+static bool storeFileExists(const String& name) {
+  return (enotSdReady && SD.exists(storeAppPath(name, true))) ||
+         (fsReady && LittleFS.exists(storeAppPath(name, false)));
+}
+
+static bool writeStoreFileOnSd(const String& name, const String& contents) {
+  if (!enotSdReady) return false;
+  SD.mkdir("/ENOTkod");
+  SD.mkdir("/ENOTkod/Apps");
+  String path = storeAppPath(name, true);
+  String temp = path + ".tmp";
+  String backup = path + ".bak";
+  if (SD.exists(backup)) {
+    if (!SD.exists(path)) {
+      if (!SD.rename(backup, path)) return false;
+    } else {
+      SD.remove(backup);
+    }
+  }
+  if (SD.exists(temp)) SD.remove(temp);
+  File file = SD.open(temp, "w");
+  if (!file) return false;
+  size_t written = file.write((const uint8_t*)contents.c_str(), contents.length());
+  file.flush();
+  file.close();
+  if (written != contents.length()) {
+    SD.remove(temp);
+    return false;
+  }
+  bool hadPrevious = SD.exists(path);
+  if (hadPrevious && !SD.rename(path, backup)) {
+    SD.remove(temp);
+    return false;
+  }
+  if (!SD.rename(temp, path)) {
+    if (hadPrevious) SD.rename(backup, path);
+    SD.remove(temp);
+    return false;
+  }
+  if (hadPrevious) SD.remove(backup);
+  return true;
+}
+
+static bool writeStoreFileOnLittleFs(const String& name, const String& contents) {
+  if (!fsReady) return false;
+  LittleFS.mkdir("/Apps");
+  String path = storeAppPath(name, false);
+  String temp = path + ".tmp";
+  String backup = path + ".bak";
+  if (LittleFS.exists(backup)) {
+    if (!LittleFS.exists(path)) {
+      if (!LittleFS.rename(backup, path)) return false;
+    } else {
+      LittleFS.remove(backup);
+    }
+  }
+  if (LittleFS.exists(temp)) LittleFS.remove(temp);
+  File file = LittleFS.open(temp, "w");
+  if (!file) return false;
+  size_t written = file.write((const uint8_t*)contents.c_str(), contents.length());
+  file.flush();
+  file.close();
+  if (written != contents.length()) {
+    LittleFS.remove(temp);
+    return false;
+  }
+  bool hadPrevious = LittleFS.exists(path);
+  if (hadPrevious && !LittleFS.rename(path, backup)) {
+    LittleFS.remove(temp);
+    return false;
+  }
+  if (!LittleFS.rename(temp, path)) {
+    if (hadPrevious) LittleFS.rename(backup, path);
+    LittleFS.remove(temp);
+    return false;
+  }
+  if (hadPrevious) LittleFS.remove(backup);
+  return true;
+}
+
+static bool writeStoreFile(const String& name, const String& contents) {
+  return writeStoreFileOnSd(name, contents) || writeStoreFileOnLittleFs(name, contents);
+}
+
+static bool readStoreFile(const String& name, String& contents, size_t maxBytes) {
+  File file;
+  if (enotSdReady) file = SD.open(storeAppPath(name, true), FILE_READ);
+  if (!file && fsReady) file = LittleFS.open(storeAppPath(name, false), FILE_READ);
+  if (!file) return false;
+  if (file.size() > maxBytes) {
+    file.close();
+    return false;
+  }
+  contents = file.readString();
+  file.close();
+  return contents.length() <= maxBytes;
 }
 
 static bool parseAppStoreCatalog(const String& json) {
@@ -5082,8 +5202,7 @@ static bool parseAppStoreCatalog(const String& json) {
     }
     if (pos >= (int)json.length() || json[pos] != '{') return false;
     int objectStart = pos++;
-    bool inString = false;
-    bool escaped = false;
+    bool inString = false, escaped = false;
     while (pos < (int)json.length()) {
       char ch = json[pos++];
       if (inString && escaped) escaped = false;
@@ -5093,99 +5212,633 @@ static bool parseAppStoreCatalog(const String& json) {
     }
     if (pos > (int)json.length() || json[pos - 1] != '}') return false;
     String object = json.substring(objectStart, pos);
-    String id, title;
-    if (!readJsonStringField(object, "id", id) ||
-        !readJsonStringField(object, "title", title) ||
-        !isSupportedStoreApp(id)) return false;
-    for (const StoreApp& item : parsed) if (item.id == id) return false;
-    parsed.push_back({ id, title });
-    if (parsed.size() > 14) return false;
+    StoreApp app;
+    String script;
+    if (!readJsonStringField(object, "id", app.id) ||
+        !readJsonStringField(object, "title", app.title) ||
+        !readJsonStringField(object, "script", script) ||
+        !isSafeStoreAppId(app.id) || app.title.length() == 0 ||
+        script != app.id + ".enot") return false;
+    for (const StoreApp& existing : parsed) if (existing.id == app.id) return false;
+    app.scriptUrl = String(APP_SCRIPT_BASE_URL) + script;
+    app.installed = storeFileExists(app.id + ".enot");
+    parsed.push_back(app);
+    if (parsed.size() > 12) return false;
   }
   if (!arrayClosed || parsed.empty()) return false;
-  parsed.push_back({ "back", "Назад" });
   appStoreItems = parsed;
   return true;
 }
 
-static void loadAppStoreCatalog() {
-  setBuiltInStoreCatalog();
-  appStoreOnline = false;
-  if (!wifiConnected()) {
-    lastWebStatus = "Магазин: автономный список";
-    return;
-  }
+static void setStarterStoreCatalog() {
+  appStoreItems.clear();
+  appStoreItems.push_back({ "reaction", "Тест реакции",
+    String(APP_SCRIPT_BASE_URL) + "reaction.enot", storeFileExists("reaction.enot") });
+  appStoreItems.push_back({ "dice", "Кубик",
+    String(APP_SCRIPT_BASE_URL) + "dice.enot", storeFileExists("dice.enot") });
+  appStoreItems.push_back({ "counter", "Счётчик",
+    String(APP_SCRIPT_BASE_URL) + "counter.enot", storeFileExists("counter.enot") });
+}
 
+static void updateInstalledStoreApps() {
+  for (StoreApp& app : appStoreItems) {
+    if (app.id != "refresh" && app.id != "back")
+      app.installed = storeFileExists(app.id + ".enot");
+  }
+}
+
+static void loadAppStoreCatalog() {
+  appStoreOnline = false;
+  String cachedCatalog;
+  if (readStoreFile("index.json", cachedCatalog, 4096) && parseAppStoreCatalog(cachedCatalog)) {
+    appStoreStatus = "Каталог из кэша";
+  } else {
+    setStarterStoreCatalog();
+    appStoreStatus = "A: скачать или запустить";
+  }
+  updateInstalledStoreApps();
+  appStoreItems.push_back({ "refresh", "Обновить каталог", "", false });
+  appStoreItems.push_back({ "back", "Назад", "", false });
+  menuCursor = constrain(menuCursor, 0, (int)appStoreItems.size() - 1);
+}
+
+static bool refreshAppStoreCatalog() {
+  if (!wifiConnected()) {
+    appStoreStatus = "Нет Wi-Fi; показан сохранённый каталог";
+    return false;
+  }
+  appStoreStatus = "Обновляю каталог...";
+  drawAppStore();
   WiFiClientSecure client;
   client.setInsecure();
   HTTPClient http;
-  http.setTimeout(3500);
+  http.setConnectTimeout(1800);
+  http.setTimeout(2200);
   if (!http.begin(client, APP_STORE_URL)) {
-    lastWebStatus = "Магазин: ошибка подключения";
-    return;
+    appStoreStatus = "Не удалось подключиться";
+    return false;
   }
   int status = http.GET();
-  if (status == HTTP_CODE_OK && http.getSize() <= 8192) {
-    String payload = http.getString();
-    if (payload.length() <= 8192 && parseAppStoreCatalog(payload)) {
-      appStoreOnline = true;
-      lastWebStatus = "Магазин: список обновлён";
-    } else {
-      lastWebStatus = "Магазин: неверный каталог";
-    }
-  } else {
-    lastWebStatus = "Магазин: сервер недоступен";
+  String payload;
+  bool valid = status == HTTP_CODE_OK && http.getSize() <= 4096;
+  if (valid) {
+    payload = http.getString();
+    valid = payload.length() <= 4096 && parseAppStoreCatalog(payload);
   }
   http.end();
   client.stop();
-  if (!appStoreOnline) setBuiltInStoreCatalog();
+  if (!valid) {
+    String errorStatus = (status == HTTP_CODE_OK) ? "Каталог повреждён" : "Сервер каталога недоступен";
+    loadAppStoreCatalog();
+    appStoreStatus = errorStatus;
+    return false;
+  }
+  if (!writeStoreFile("index.json", payload)) {
+    appStoreStatus = "Каталог обновлён, кэш недоступен";
+  } else {
+    appStoreStatus = "Каталог обновлён";
+  }
+  appStoreOnline = true;
+  updateInstalledStoreApps();
+  appStoreItems.push_back({ "refresh", "Обновить каталог", "", false });
+  appStoreItems.push_back({ "back", "Назад", "", false });
+  menuCursor = (int8_t)min((int)menuCursor, (int)appStoreItems.size() - 1);
+  return true;
+}
+
+struct UserAppTokens {
+  char values[6][161];
+  uint8_t count;
+};
+
+static bool tokenizeUserAppLine(const String& line, UserAppTokens& tokens) {
+  tokens.count = 0;
+  int pos = 0;
+  while (pos < (int)line.length()) {
+    while (pos < (int)line.length() && isspace((unsigned char)line[pos])) pos++;
+    if (pos >= (int)line.length()) break;
+    if (tokens.count >= 6) return false;
+    char* out = tokens.values[tokens.count];
+    size_t written = 0;
+    bool quoted = line[pos] == '"';
+    if (quoted) pos++;
+    while (pos < (int)line.length()) {
+      char ch = line[pos++];
+      if (quoted && ch == '"') break;
+      if (!quoted && isspace((unsigned char)ch)) break;
+      if (ch == '\\' && quoted && pos < (int)line.length()) {
+        char next = line[pos++];
+        if (next != '"' && next != '\\') return false;
+        ch = next;
+      }
+      if (written >= 160) return false;
+      out[written++] = ch;
+    }
+    if (quoted && (pos == 0 || line[pos - 1] != '"')) return false;
+    out[written] = '\0';
+    tokens.count++;
+  }
+  return true;
+}
+
+static bool isUserAppButton(const char* name) {
+  static const char* const buttons[] = {
+    "btnUp", "btnDown", "btnLeft", "btnRight",
+    "btnA", "btnB", "btnStart", "btnSelect"
+  };
+  for (const char* button : buttons) if (strcmp(name, button) == 0) return true;
+  return false;
+}
+
+static bool findUserAppLabel(const char* label, int& lineIndex) {
+  for (const UserAppLabel& item : userAppLabels) {
+    if (strcmp(item.name, label) == 0) {
+      lineIndex = item.line;
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool parseUserAppScript(const String& source, String& error) {
+  userAppScript.clear();
+  userAppLabels.clear();
+  if (source.length() == 0 || source.length() > 8192) {
+    error = "Размер сценария должен быть 1–8192 байт";
+    return false;
+  }
+  int pos = 0;
+  while (pos < (int)source.length()) {
+    int end = source.indexOf('\n', pos);
+    if (end < 0) end = source.length();
+    if (end - pos > 160) {
+      error = "Строка длиннее 160 байт";
+      return false;
+    }
+    String line = source.substring(pos, end);
+    line.trim();
+    if (line.length() && line[0] != '#') {
+      if (userAppScript.size() >= 256) {
+        error = "Сценарий превышает 256 строк";
+        return false;
+      }
+      userAppScript.push_back(line);
+    }
+    pos = end + 1;
+  }
+  if (userAppScript.empty()) {
+    error = "Сценарий пустой";
+    return false;
+  }
+
+  for (size_t i = 0; i < userAppScript.size(); i++) {
+    const String& line = userAppScript[i];
+    if (line[0] == ':') {
+      size_t labelLength = line.length() - 1;
+      if (labelLength == 0 || labelLength > 24) {
+        error = "Неверная метка перехода";
+        return false;
+      }
+      UserAppLabel label = {};
+      memcpy(label.name, line.c_str() + 1, labelLength);
+      label.name[labelLength] = '\0';
+      for (size_t j = 0; j < labelLength; j++) {
+        char ch = label.name[j];
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+              (ch >= '0' && ch <= '9') || ch == '_' || ch == '-')) {
+          error = "Неверная метка перехода";
+          return false;
+        }
+      }
+      for (const UserAppLabel& existing : userAppLabels) {
+        if (strcmp(existing.name, label.name) == 0) {
+          error = "Повторяется метка перехода";
+          return false;
+        }
+      }
+      label.line = (uint16_t)i;
+      userAppLabels.push_back(label);
+      continue;
+    }
+    UserAppTokens tokens;
+    if (!tokenizeUserAppLine(line, tokens) || tokens.count == 0) {
+      error = "Неверный формат команды";
+      return false;
+    }
+    const char* op = tokens.values[0];
+    bool known =
+      strcmp(op, "clearScreen") == 0 || strcmp(op, "drawRect") == 0 ||
+      strcmp(op, "drawText") == 0 || strcmp(op, "tone") == 0 ||
+      strcmp(op, "delay") == 0 || strcmp(op, "randomDelay") == 0 ||
+      strcmp(op, "timerStart") == 0 || strcmp(op, "counterReset") == 0 ||
+      strcmp(op, "counterAdd") == 0 || strcmp(op, "random") == 0 ||
+      strcmp(op, "goto") == 0 || strcmp(op, "if") == 0 ||
+      strcmp(op, "exit") == 0;
+    if (!known) {
+      error = "Неизвестная команда: " + String(op);
+      return false;
+    }
+    uint8_t expected =
+      (strcmp(op, "clearScreen") == 0 || strcmp(op, "delay") == 0 ||
+       strcmp(op, "timerStart") == 0 || strcmp(op, "counterReset") == 0 ||
+       strcmp(op, "exit") == 0 || strcmp(op, "goto") == 0) ? 2 : 0;
+    if (strcmp(op, "drawText") == 0) expected = 5;
+    else if (strcmp(op, "drawRect") == 0) expected = 6;
+    else if (strcmp(op, "tone") == 0 || strcmp(op, "random") == 0 ||
+             strcmp(op, "randomDelay") == 0 || strcmp(op, "if") == 0) expected = 3;
+    else if (strcmp(op, "counterAdd") == 0) expected = 2;
+    if (strcmp(op, "timerStart") == 0 || strcmp(op, "counterReset") == 0 ||
+        strcmp(op, "exit") == 0) expected = 1;
+    if (tokens.count != expected) {
+      error = "Неверное число аргументов у команды " + String(op);
+      return false;
+    }
+    if (strcmp(op, "if") == 0 && !isUserAppButton(tokens.values[1])) {
+      error = "Неверная кнопка в команде if";
+      return false;
+    }
+  }
+
+  for (const String& line : userAppScript) {
+    if (line[0] == ':') continue;
+    UserAppTokens tokens;
+    tokenizeUserAppLine(line, tokens);
+    if (strcmp(tokens.values[0], "goto") == 0 ||
+        strcmp(tokens.values[0], "if") == 0) {
+      const char* label = tokens.values[strcmp(tokens.values[0], "if") == 0 ? 2 : 1];
+      int target = -1;
+      if (!findUserAppLabel(label, target)) {
+        error = "Не найдена метка: " + String(label);
+        return false;
+      }
+    }
+  }
+  error = "";
+  return true;
+}
+
+static bool readUserAppNumber(const char* text, long minValue, long maxValue, long& value) {
+  char* end = nullptr;
+  long parsed = strtol(text, &end, 0);
+  if (!end || end == text || *end != '\0' || parsed < minValue || parsed > maxValue) return false;
+  value = parsed;
+  return true;
+}
+
+static uint16_t userAppColor(const char* text) {
+  long value = 0;
+  if (!readUserAppNumber(text, 0, 0xFFFFFF, value)) return enotTextColor();
+  if (value <= 0xFFFF) return (uint16_t)value;
+  uint8_t r = (uint8_t)((value >> 16) & 0xFF);
+  uint8_t g = (uint8_t)((value >> 8) & 0xFF);
+  uint8_t b = (uint8_t)(value & 0xFF);
+  return (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+}
+
+static uint16_t userAppButtonMask() {
+  uint16_t mask = 0;
+  if (upPressed) mask |= 1U << 0;
+  if (downPressed) mask |= 1U << 1;
+  if (leftPressed) mask |= 1U << 2;
+  if (rightPressed) mask |= 1U << 3;
+  if (buttonAPressed) mask |= 1U << 4;
+  if (buttonBPressed) mask |= 1U << 5;
+  if (buttonStartPressed) mask |= 1U << 6;
+  if (buttonSelectOnlyPressed) mask |= 1U << 7;
+  return mask;
+}
+
+static uint16_t userAppButtonBit(const char* name) {
+  static const char* const names[] = {
+    "btnUp", "btnDown", "btnLeft", "btnRight",
+    "btnA", "btnB", "btnStart", "btnSelect"
+  };
+  for (uint8_t i = 0; i < 8; i++) if (strcmp(name, names[i]) == 0) return 1U << i;
+  return 0;
+}
+
+static bool loadUserAppScript(const String& id, String& error) {
+  String source;
+  if (!readStoreFile(id + ".enot", source, 8192)) {
+    error = "Файл приложения не найден";
+    return false;
+  }
+  return parseUserAppScript(source, error);
+}
+
+static bool installStoreApp(StoreApp& app) {
+  if (!wifiConnected()) {
+    appStoreStatus = "Для скачивания нужен Wi-Fi";
+    return false;
+  }
+  appStoreStatus = "Скачиваю " + app.title + "...";
+  drawAppStore();
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  http.setConnectTimeout(2200);
+  http.setTimeout(3000);
+  if (!http.begin(client, app.scriptUrl)) {
+    appStoreStatus = "Не удалось подключиться";
+    return false;
+  }
+  int status = http.GET();
+  String source;
+  bool downloaded = status == HTTP_CODE_OK && http.getSize() <= 8192;
+  if (downloaded) {
+    source = http.getString();
+    downloaded = source.length() <= 8192;
+  }
+  http.end();
+  client.stop();
+  if (!downloaded) {
+    appStoreStatus = status == HTTP_CODE_OK ? "Файл слишком большой" : "Не удалось скачать";
+    return false;
+  }
+  String error;
+  if (!parseUserAppScript(source, error)) {
+    appStoreStatus = "Сценарий отклонён: " + error;
+    return false;
+  }
+  if (!writeStoreFile(app.id + ".enot", source)) {
+    appStoreStatus = "Нет места: нужна SD или LittleFS";
+    return false;
+  }
+  app.installed = true;
+  appStoreStatus = "Установлено; запускаю...";
+  return true;
+}
+
+static void drawUserAppHeader() {
+  enotTft.fillScreen(enotBgColor());
+  CyrillicGFX::printUTF8(10, 10, userAppTitle.c_str(), enotTextColor(), 1);
+  enotTft.drawFastHLine(0, 34, 240, enotAccentColor());
+  CyrillicGFX::printUTF8(8, 303, "SELECT удерживать: выход", enotMutedColor(), 1);
+}
+
+static void startUserApp(const StoreApp& app) {
+  String error;
+  if (!loadUserAppScript(app.id, error)) {
+    appStoreStatus = error;
+    lastWebStatus = "Ошибка приложения: " + error;
+    markDirty();
+    return;
+  }
+  stopSongPlayback();
+  stopMetronome(false);
+  noTone(BUZZER_PIN);
+  userAppId = app.id;
+  userAppTitle = app.title;
+  userAppError = "";
+  userAppPc = 0;
+  userAppCounter = 0;
+  userAppRandomValue = 0;
+  userAppTimerStarted = false;
+  userAppTimerStartMs = 0;
+  userAppWakeMs = 0;
+  userAppLastRunMs = 0;
+  userAppSelectHeldMs = 0;
+  userAppPendingButtons = 0;
+  userAppRunning = true;
+  userAppFaulted = false;
+  userAppIgnoreButtonsOnce = true;
+  gameState = ST_SCRIPT_APP;
+  drawUserAppHeader();
+  markDirty();
+}
+
+static void leaveUserApp() {
+  userAppRunning = false;
+  userAppFaulted = false;
+  userAppPendingButtons = 0;
+  consumeDebouncedButtonPresses();
+#ifdef ENOTKOD_OFFLINE_SIM
+  simKeysUntil = millis();
+#endif
+  noTone(BUZZER_PIN);
+  gameState = ST_APP_STORE;
+  appStoreStatus = "Приложение закрыто";
+  markDirty();
+}
+
+static void appendScriptText(char* output, size_t capacity, size_t& used, const char* value) {
+  while (*value && used + 1 < capacity) output[used++] = *value++;
+}
+
+static void renderUserAppText(const char* source, char* output, size_t capacity,
+                              unsigned long now) {
+  size_t used = 0;
+  while (*source && used + 1 < capacity) {
+    unsigned long number = 0;
+    if (strncmp(source, "{millis}", 8) == 0) {
+      number = now;
+      source += 8;
+    } else if (strncmp(source, "{timer}", 7) == 0) {
+      number = userAppTimerStarted ? now - userAppTimerStartMs : 0;
+      source += 7;
+    } else if (strncmp(source, "{counter}", 9) == 0) {
+      char value[16];
+      snprintf(value, sizeof(value), "%d", userAppCounter);
+      appendScriptText(output, capacity, used, value);
+      source += 9;
+      continue;
+    } else if (strncmp(source, "{random}", 8) == 0) {
+      char value[16];
+      snprintf(value, sizeof(value), "%d", userAppRandomValue);
+      appendScriptText(output, capacity, used, value);
+      source += 8;
+      continue;
+    } else {
+      output[used++] = *source++;
+      continue;
+    }
+    char value[16];
+    snprintf(value, sizeof(value), "%lu", number);
+    appendScriptText(output, capacity, used, value);
+  }
+  output[used] = '\0';
+}
+
+static void failUserApp(const String& error) {
+  userAppFaulted = true;
+  userAppRunning = false;
+  userAppError = error;
+  noTone(BUZZER_PIN);
+  enotTft.fillRect(0, 38, 240, 260, enotBgColor());
+  CyrillicGFX::printUTF8(10, 72, "ОШИБКА СЦЕНАРИЯ", enotAccentColor(), 1);
+  CyrillicGFX::printUTF8(10, 100, error.c_str(), enotTextColor(), 1);
+  CyrillicGFX::printUTF8(10, 142, "Удерживай SELECT", enotMutedColor(), 1);
+}
+
+static void consumeUserAppInput(unsigned long now) {
+  lastBtnActionMs = now;
+#ifdef ENOTKOD_OFFLINE_SIM
+  simKeysUntil = now;
+#endif
+  consumeDebouncedButtonPresses();
+}
+
+static void updateUserApp(unsigned long now) {
+  if (gameState != ST_SCRIPT_APP) return;
+  if (userAppIgnoreButtonsOnce) {
+    userAppIgnoreButtonsOnce = false;
+    userAppPendingButtons = 0;
+    if (userAppButtonMask()) consumeUserAppInput(now);
+    return;
+  }
+  userAppPendingButtons |= userAppButtonMask();
+#ifndef ENOTKOD_OFFLINE_SIM
+  if (debouncedButtonDown(BTN_SELECT_PIN)) {
+    if (userAppSelectHeldMs == 0) userAppSelectHeldMs = now;
+    else if ((unsigned long)(now - userAppSelectHeldMs) >= 800) {
+      leaveUserApp();
+      return;
+    }
+  } else userAppSelectHeldMs = 0;
+#endif
+  if (userAppFaulted) {
+    if (buttonBPressed || buttonSelectOnlyPressed) leaveUserApp();
+    if (userAppButtonMask()) consumeUserAppInput(now);
+    return;
+  }
+  if (!userAppRunning || (long)(now - userAppLastRunMs) < 20) return;
+  userAppLastRunMs = now;
+  if ((long)(now - userAppWakeMs) < 0) {
+    if (userAppButtonMask()) consumeUserAppInput(now);
+    return;
+  }
+
+  uint16_t activeButtons = userAppPendingButtons;
+  userAppPendingButtons = 0;
+  for (uint8_t budget = 0; budget < 24 && userAppRunning; budget++) {
+    if (userAppPc >= (int)userAppScript.size()) {
+      leaveUserApp();
+      return;
+    }
+    const String& line = userAppScript[userAppPc];
+    if (line[0] == ':') {
+      userAppPc++;
+      continue;
+    }
+    UserAppTokens tokens;
+    if (!tokenizeUserAppLine(line, tokens) || tokens.count == 0) {
+      failUserApp("Неверная строка команды");
+      return;
+    }
+    const char* op = tokens.values[0];
+    long a = 0, b = 0, c = 0, d = 0;
+    if (strcmp(op, "clearScreen") == 0) {
+      enotTft.fillScreen(userAppColor(tokens.values[1]));
+      userAppPc++;
+    } else if (strcmp(op, "drawRect") == 0) {
+      if (!readUserAppNumber(tokens.values[1], 0, 239, a) ||
+          !readUserAppNumber(tokens.values[2], 36, 319, b) ||
+          !readUserAppNumber(tokens.values[3], 1, 240, c) ||
+          !readUserAppNumber(tokens.values[4], 1, 284, d)) {
+        failUserApp("Неверные координаты drawRect");
+        return;
+      }
+      enotTft.drawRect((int)a, (int)b, min((int)c, 240 - (int)a),
+                       min((int)d, 320 - (int)b), userAppColor(tokens.values[5]));
+      userAppPc++;
+    } else if (strcmp(op, "drawText") == 0) {
+      if (!readUserAppNumber(tokens.values[1], 0, 239, a) ||
+          !readUserAppNumber(tokens.values[2], 36, 300, b)) {
+        failUserApp("Неверные координаты drawText");
+        return;
+      }
+      char text[192];
+      renderUserAppText(tokens.values[4], text, sizeof(text), now);
+      CyrillicGFX::printUTF8((int)a, (int)b, text, userAppColor(tokens.values[3]), 1);
+      userAppPc++;
+    } else if (strcmp(op, "tone") == 0) {
+      if (!readUserAppNumber(tokens.values[1], 0, 4000, a) ||
+          !readUserAppNumber(tokens.values[2], 1, 2000, b)) {
+        failUserApp("Неверные аргументы tone");
+        return;
+      }
+      noTone(BUZZER_PIN);
+      if (soundEnabled && a > 0) tone(BUZZER_PIN, (unsigned int)a, (unsigned int)b);
+      userAppPc++;
+    } else if (strcmp(op, "delay") == 0 || strcmp(op, "randomDelay") == 0) {
+      if (!readUserAppNumber(tokens.values[1], 0, 10000, a) ||
+          (strcmp(op, "randomDelay") == 0 &&
+           !readUserAppNumber(tokens.values[2], a, 10000, b))) {
+        failUserApp("Неверное значение delay");
+        return;
+      }
+      if (strcmp(op, "randomDelay") == 0) a = random((long)a, (long)b + 1);
+      userAppPc++;
+      userAppWakeMs = now + (unsigned long)max(16L, a);
+      break;
+    } else if (strcmp(op, "timerStart") == 0) {
+      userAppTimerStartMs = now;
+      userAppTimerStarted = true;
+      userAppPc++;
+    } else if (strcmp(op, "counterReset") == 0) {
+      userAppCounter = 0;
+      userAppPc++;
+    } else if (strcmp(op, "counterAdd") == 0) {
+      if (!readUserAppNumber(tokens.values[1], -100000, 100000, a)) {
+        failUserApp("Неверное значение counterAdd");
+        return;
+      }
+      userAppCounter = constrain(userAppCounter + (int)a, -100000, 100000);
+      userAppPc++;
+    } else if (strcmp(op, "random") == 0) {
+      if (!readUserAppNumber(tokens.values[1], -100000, 100000, a) ||
+          !readUserAppNumber(tokens.values[2], a, 100000, b)) {
+        failUserApp("Неверные границы random");
+        return;
+      }
+      userAppRandomValue = (int)random((long)a, (long)b + 1);
+      userAppPc++;
+    } else if (strcmp(op, "goto") == 0) {
+      int target = -1;
+      if (!findUserAppLabel(tokens.values[1], target)) {
+        failUserApp("Метка goto не найдена");
+        return;
+      }
+      userAppPc = target;
+    } else if (strcmp(op, "if") == 0) {
+      if (activeButtons & userAppButtonBit(tokens.values[1])) {
+        int target = -1;
+        if (!findUserAppLabel(tokens.values[2], target)) {
+          failUserApp("Метка if не найдена");
+          return;
+        }
+        userAppPc = target;
+      } else userAppPc++;
+    } else if (strcmp(op, "exit") == 0) {
+      leaveUserApp();
+      return;
+    } else {
+      failUserApp("Команда не поддерживается");
+      return;
+    }
+  }
+  if (userAppButtonMask()) consumeUserAppInput(now);
 }
 
 static void launchAppStoreItem(int appId) {
   if (appId < 0 || appId >= (int)appStoreItems.size()) return;
-  String id = appStoreItems[appId].id;
-  if (id == "back") {
+  if (appStoreItems[appId].id == "back") {
     gameState = ST_TOOLS_MENU;
     menuCursor = 1;
-  } else if (id == "music") {
-    gameState = ST_MUSIC_MENU;
-    menuCursor = 0;
-  } else if (id == "calculator") {
-    gameState = ST_CALCULATOR;
-    evaluateCalcExpression(calcExpr);
-  } else if (id == "metronome") {
-    metroRunning = true;
-    metroBeat = 0;
-    setMetronomeBpm(metroBpm);
-    gameState = ST_METRONOME;
-  } else if (id == "notes") {
-    gameState = ST_NOTES_LIST;
-    noteCursor = 0;
-  } else if (id == "bluetooth") {
-    gameState = ST_BT_PLAYER;
-  } else if (id == "slots") {
-    gameState = ST_SLOT_GAME;
-  } else if (id == "snake") {
-    startSnake();
-  } else if (id == "tetris") {
-    startTetris();
-  } else if (id == "bottle") {
-    gameState = ST_BOTTLE_GAME;
-    bottleState = 0;
-    bottleLanded = true;
-    bottleScore = 0;
-    bottleAnimTime = millis();
-  } else if (id == "flappy") {
-    startFlappy();
-  } else if (id == "pong") {
-    startPong();
-  } else if (id == "dino") {
-    startDino();
-  } else if (id == "doodle") {
-    startDoodle();
-  } else if (id == "clicker") {
-    gameState = ST_CLICKER_GAME;
+    markDirty();
+    return;
   }
-  markDirty();
+  if (appStoreItems[appId].id == "refresh") {
+    refreshAppStoreCatalog();
+    markDirty();
+    return;
+  }
+  if (!appStoreItems[appId].installed && !installStoreApp(appStoreItems[appId])) {
+    markDirty();
+    return;
+  }
+  StoreApp selected = appStoreItems[appId];
+  startUserApp(selected);
 }
 
 void loop() {
@@ -5218,6 +5871,7 @@ void loop() {
   const unsigned long previousButtonActionMs = lastBtnActionMs;
   handleButtons();
   if (lastBtnActionMs != previousButtonActionMs) consumeDebouncedButtonPresses();
+  updateUserApp(millis());
   if (gameState == ST_MAIN_MENU) mainMenuAnimTick();
 
   now = millis();
@@ -5464,6 +6118,7 @@ void beep(int freq, int duration) {
 void startToneSeq(const ToneStep* seq, uint8_t len, bool returnToTest) {
   stopSongPlayback();
   metroRunning = false;
+  metroWebOwned = false;
   noTone(BUZZER_PIN);
   if (!soundEnabled || !seq || len == 0) {
     activeSeq = nullptr;
@@ -6140,6 +6795,7 @@ void handleButtons() {
   }
   if (disabledMode) return;
   if (gameState == ST_OTA_UPDATING || gameState == ST_OTA_DONE) return;
+  if (gameState == ST_SCRIPT_APP) return;
 
   if (gameState == ST_SPLASH) {
     if (selectPressed && ((unsigned long)(now - lastBtnActionMs) > BTN_COOLDOWN_MS)) {
@@ -6538,6 +7194,9 @@ void handleButtons() {
         lastBtnActionMs = now;
         setMetronomeBpm(metroBpm - 5);
       } else if (selectPressed) {
+        lastBtnActionMs = now;
+        stopMetronome(true);
+      } else if (buttonBPressed || buttonSelectOnlyPressed) {
         lastBtnActionMs = now;
         stopMetronome(true);
       }
@@ -7205,6 +7864,7 @@ void handleButtons() {
           gameState = ST_PIANO_MODE;
         } else if (menuCursor == 1) {
           metroRunning = true;
+          metroWebOwned = false;
           metroBeat = 0;
           setMetronomeBpm(metroBpm);
           gameState = ST_METRONOME;
@@ -7810,7 +8470,7 @@ static void drawToolsMenu() {
   CyrillicGFX::printUTF8(12, 14, "ФУНКЦИИ", enotTextColor(), 2);
   enotTft.drawFastHLine(0, 44, 240, enotAccentColor());
   const char* ledLabel = statusLedOn ? "Светодиод GPIO2: ВКЛ" : "Светодиод GPIO2: ВЫКЛ";
-  const char* labels[] = { ledLabel, "Магазин приложений", "Назад" };
+  const char* labels[] = { ledLabel, "Загрузить приложения", "Назад" };
   for (int i = 0; i < 3; i++) {
     int y = 58 + i * 58;
     enotTft.fillRoundRect(10, y, 220, 48, 6, menuCursor == i ? enotPanel2Color() : enotPanelColor());
@@ -7822,8 +8482,8 @@ static void drawToolsMenu() {
 }
 
 static void drawAppStore() {
-  CyrillicGFX::printUTF8(12, 14, "МАГАЗИН", enotTextColor(), 2);
-  CyrillicGFX::printUTF8(154, 19, appStoreOnline ? "ОНЛАЙН" : "ОФЛАЙН", enotMutedColor(), 1);
+  CyrillicGFX::printUTF8(12, 14, "ПРИЛОЖЕНИЯ", enotTextColor(), 2);
+  CyrillicGFX::printUTF8(168, 19, appStoreOnline ? "ОНЛАЙН" : "КЭШ", enotMutedColor(), 1);
   enotTft.drawFastHLine(0, 44, 240, enotAccentColor());
   int count = (int)appStoreItems.size();
   int visibleCount = min(6, count);
@@ -7834,9 +8494,15 @@ static void drawAppStore() {
     enotTft.fillRoundRect(10, y, 220, 30, 5, menuCursor == item ? enotPanel2Color() : enotPanelColor());
     enotTft.drawRoundRect(10, y, 220, 30, 5, menuCursor == item ? enotAccentColor() : enotMutedColor());
     CyrillicGFX::printUTF8(18, y + 9, appStoreItems[item].title.c_str(), enotTextColor(), 1);
+    if (appStoreItems[item].id != "back" && appStoreItems[item].id != "refresh") {
+      CyrillicGFX::printUTF8(184, y + 9,
+        appStoreItems[item].installed ? "УСТ." : "СКАЧ.",
+        appStoreItems[item].installed ? enotAccentColor() : enotMutedColor(), 1);
+    }
   }
-  CyrillicGFX::printUTF8(12, 264, "Встроенные игры и приложения", enotMutedColor(), 1);
-  CyrillicGFX::printUTF8(12, 282, "A: открыть   B: назад", enotMutedColor(), 1);
+  enotTft.fillRect(8, 258, 224, 52, enotBgColor());
+  CyrillicGFX::printUTF8(12, 264, appStoreStatus.c_str(), enotMutedColor(), 1);
+  CyrillicGFX::printUTF8(12, 284, "A: скачать/запустить B: назад", enotMutedColor(), 1);
 }
 
 static void drawBluetoothPlayer() {
@@ -8208,16 +8874,21 @@ void renderDisplay() {
 
   if (gameState == ST_APP_STORE) {
     static int lastStoreCursor = -1;
+    static String lastStoreStatus;
     if (stateChanged) {
       enotTft.fillScreen(enotBgColor());
       lastStoreCursor = -1;
+      lastStoreStatus = "";
     }
-    if (lastStoreCursor != menuCursor) {
+    if (lastStoreCursor != menuCursor || lastStoreStatus != appStoreStatus) {
       drawAppStore();
       lastStoreCursor = menuCursor;
+      lastStoreStatus = appStoreStatus;
     }
     return;
   }
+
+  if (gameState == ST_SCRIPT_APP) return;
 
   if (gameState == ST_BT_PLAYER) {
     if (stateChanged) enotTft.fillScreen(enotBgColor());

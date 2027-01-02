@@ -1,0 +1,20 @@
+# ENOT app script v1; SELECT held for 800 ms exits.
+:home
+clearScreen 0x0000
+drawText 14 66 0xFFFF "КУБИК"
+drawText 14 102 0x07FF "A: бросить кубик"
+:wait
+if btnA roll
+delay 40
+goto wait
+:roll
+random 1 6
+tone 880 60
+clearScreen 0x0000
+drawText 14 66 0xFFFF "ВЫПАЛО"
+drawText 92 128 0xFFE0 "{random}"
+drawText 14 210 0xFFFF "A: бросить ещё"
+:show
+if btnA home
+delay 40
+goto show

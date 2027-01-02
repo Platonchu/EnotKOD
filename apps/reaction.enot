@@ -1,0 +1,36 @@
+# ENOT app script v1; SELECT held for 800 ms exits.
+:home
+clearScreen 0x0000
+drawText 14 66 0xFFFF "ТЕСТ РЕАКЦИИ"
+drawText 14 100 0x07FF "Нажми A для старта"
+:homeWait
+if btnA countdown
+delay 40
+goto homeWait
+:countdown
+randomDelay 1200 4000
+if btnA tooEarly
+tone 1500 70
+timerStart
+:wait
+clearScreen 0x0000
+drawText 14 92 0xF800 "ЖМИ A!"
+:poll
+if btnA result
+delay 20
+goto poll
+:result
+clearScreen 0x0000
+drawText 14 82 0xFFFF "ТВОЁ ВРЕМЯ"
+drawText 20 130 0x07E0 "{timer} мс"
+drawText 14 194 0xFFFF "A: ещё раз"
+:resultWait
+if btnA home
+delay 40
+goto resultWait
+:tooEarly
+tone 300 160
+clearScreen 0x0000
+drawText 14 100 0xF800 "РАНЬШЕ СИГНАЛА"
+delay 1200
+goto home
